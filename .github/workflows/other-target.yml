@@ -1,0 +1,13 @@
+# Shows whether `pull_request_target` stays blocked for a workflow that the
+# Actions policy does not name. It checks out nothing and has no permissions.
+name: Other target
+on:
+  pull_request_target:
+    types: [labeled, synchronize]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "pull_request_target ran for a workflow outside the policy"

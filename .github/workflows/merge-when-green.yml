@@ -1,0 +1,357 @@
+# Squash-merges a pull request labelled `merge-when-green` once the gate
+# workflow is green on its current head SHA, so no agent session sits idle
+# waiting on CI (avoiding >1h prompt-cache cold starts).
+#
+# Safety invariants:
+# - The label vouches for the exact commit that passed review; pushing a new
+#   commit removes the label automatically (`synchronize` trigger). Should that
+#   job not run (it could not start, or waits on a busy self-hosted runner), the
+#   merge still refuses a label applied before the head's newest gate run.
+# - Both triggers (`workflow_run` when the gate finishes, and `pull_request_target`
+#   when the label is applied) re-check the PR's current head SHA and the newest
+#   gate run on that head, so stale events cannot merge anything.
+# - Runs exclusively from the default branch with no checkout of PR code.
+# - Rejects forks, draft PRs, and green gate runs older than 24 hours.
+# - Because a merge performed with `GITHUB_TOKEN` does not trigger `push`
+#   workflows on the default branch, this workflow dispatches the gate workflow
+#   on `main` explicitly (`workflow_dispatch`) and comments on the merged PR if
+#   that post-merge gate fails.
+# - Merges made with `GITHUB_TOKEN` do not apply closing keywords either: a PR
+#   whose description says `Closes #12` leaves issue #12 open. Before merging
+#   into the default branch, this workflow therefore asks GitHub which open
+#   issues of this repository the PR will close (`closingIssuesReferences`, the
+#   list GitHub shows on the PR: closing keywords in its description and issues
+#   linked in its sidebar), and after the merge closes each of them with the
+#   comment "Done with #<PR> (merged as <sha>)." Issues of other repositories
+#   are left alone. GitHub answers with the first 100 of them; if it counts
+#   more, the workflow warns and says so in a comment on the merged PR. If that
+#   query or closing fails, it warns and comments on the PR; the merge stands
+#   and the job does not fail. This needs `issues: write`.
+# - `GITHUB_TOKEN` may not create or update files under `.github/workflows/`,
+#   so the merge API refuses a PR that changes one, however often it retries.
+#   Such a PR (a file added, changed, removed or renamed there) loses the label
+#   with one comment listing those files; merge it by hand.
+#
+# Adapting to your repository:
+# 1. Copy to `.github/workflows/merge-when-green.yml`.
+# 2. Match `workflows: [Gate]` below to the `name:` of your CI/gate workflow.
+# 3. Match `GATE_WORKFLOW_FILE` (default `gate.yml`) and `DEFAULT_BRANCH`
+#    (default `main`) to your repository; if your default branch is not `main`,
+#    also update `head_branch == 'main'` in the job `if:` condition below.
+# 4. Ensure your gate workflow enables `on: workflow_dispatch:` so this
+#    workflow can trigger the post-merge gate on the default branch.
+# 5. Only in a public repository: allow `pull_request_target` for this file.
+#    GitHub blocks that event there unless an Actions policy with an event
+#    rule allows it (Settings, Actions, Policies; a policy can be limited to
+#    this one workflow file). Without it, a label applied after the gate is
+#    green merges nothing, and a push leaves the label on. An unreviewed commit
+#    still cannot merge, since the merge refuses a label older than the newest
+#    gate run. Do not allow the event for workflows that run code of a pull
+#    request: they would run a fork's code with this repository's token.
+#    (All this is from GitHub's documentation, not tried in a public
+#    repository yet.)
+name: Merge when green
+
+on:
+  workflow_run:
+    # Must match the `name:` field of your gate workflow file.
+    workflows: [Gate]
+    types: [completed]
+  pull_request_target:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+  issues: write
+
+jobs:
+  merge:
+    if: >-
+      (github.event_name == 'pull_request_target'
+        && ((github.event.action == 'labeled'
+            && github.event.label.name == 'merge-when-green')
+          || (github.event.action == 'synchronize'
+            && contains(github.event.pull_request.labels.*.name, 'merge-when-green'))))
+      || (github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'pull_request'
+        && github.event.workflow_run.conclusion == 'success')
+      || (github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'workflow_dispatch'
+        && github.event.workflow_run.head_branch == 'main'
+        && github.event.workflow_run.triggering_actor.login == 'github-actions[bot]'
+        && github.event.workflow_run.conclusion != 'success')
+    # The repository variable MERGE_RUNNER names another runner: one label or a
+    # JSON list of labels; unset, GitHub's ubuntu-latest. It must be Linux with
+    # bash, GNU coreutils, gh and jq. The job holds a token that can merge and
+    # push, so give it a runner that runs no pull request code (not the one
+    # that runs the gate).
+    runs-on: ${{ (startsWith(vars.MERGE_RUNNER, '[') || startsWith(vars.MERGE_RUNNER, '{')) && fromJSON(vars.MERGE_RUNNER) || vars.MERGE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    # Serialize merges per branch so concurrent label + gate events do not race.
+    # A `synchronize` push gets its own group so label removal is never queued
+    # behind a merge; a racing merge is rejected by GitHub's `sha` check.
+    concurrency:
+      group: >-
+        merge-when-green-${{ github.event.action == 'synchronize'
+          && format('push-{0}', github.run_id)
+          || github.event.pull_request.head.ref || github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      - name: Squash-merge when labelled and gate is green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          GATE_WORKFLOW_FILE: gate.yml
+          DEFAULT_BRANCH: main
+          LABEL_NAME: merge-when-green
+          MAX_GREEN_AGE_HOURS: "24"
+        run: |
+          set -euo pipefail
+
+          # Set DRY_RUN=1 when testing manually to print write calls instead of executing them.
+          gh_write() {
+            if [ -n "${DRY_RUN:-}" ]; then echo "DRY_RUN: gh api $*" >&2; else gh api "$@"; fi
+          }
+          comment_pr() {
+            gh_write "repos/$GH_REPO/issues/$1/comments" -f body="$2" > /dev/null
+          }
+
+          # BEGIN linked_issues (tests/test_workflow_templates.py runs this block)
+          # Prints GitHub's count of all issues that pull request $2 of repository $1
+          # will close when merged, then, once each, the open issues of repository $1
+          # among them: GitHub's own list (`closingIssuesReferences`, the first 100),
+          # which holds the issues a closing keyword in the description names
+          # (`Closes #12`, `fixes owner/repo#5`) and those linked in the sidebar. The
+          # count tells a cut list. Issues of other repositories are left out, since
+          # GITHUB_TOKEN cannot close them. An error about single entries (an issue the
+          # token may not read) makes gh exit 1 but still comes with the rest of the
+          # list, so only an answer without the list fails.
+          linked_issues() {
+            local answer
+            answer=$(gh api graphql -f owner="${1%%/*}" -f name="${1#*/}" -F number="$2" -f query='
+              query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) {
+                    closingIssuesReferences(first: 100) {
+                      totalCount
+                      nodes { number state repository { nameWithOwner } }
+                    }
+                  }
+                }
+              }') || true
+            jq -r --arg repo "$1" '.data.repository.pullRequest.closingIssuesReferences as $refs
+              | $refs.nodes as $nodes
+              | if ($nodes | type) != "array" then error("no closingIssuesReferences in the answer")
+                else ($refs.totalCount // ($nodes | length)),
+                  ([$nodes[] | select(. != null and .state == "OPEN"
+                    and (.repository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase))
+                  | .number] | unique | .[]) end' <<<"${answer:-null}"
+          }
+
+          # Splits $1, the output of linked_issues: sets linked_total to the count on its
+          # first line (0 if $1 is empty or that line is no number) and linked to the
+          # issue numbers on the lines after it.
+          split_linked() {
+            linked_total=$(head -n 1 <<<"$1")
+            linked=$(tail -n +2 <<<"$1")
+            [[ $linked_total =~ ^[0-9]+$ ]] || linked_total=0
+          }
+          # END linked_issues
+
+          # Close the issues $3 (from linked_issues, read before the merge) that the
+          # merged PR $1 closes; GitHub does not do it for merges made with GITHUB_TOKEN.
+          # $4 is GitHub's count of them: above 100, the rest of the list is missing.
+          # Failures warn and comment on the PR, but never fail the job.
+          close_named_issues() {
+            local pr=$1 sha=$2 total=${4:-0} issue info
+            for issue in $3; do
+              if info=$(gh_write -X PATCH "repos/$GH_REPO/issues/$issue" -f state=closed -f state_reason=completed 2>&1 > /dev/null); then
+                echo "Closed issue #$issue."
+                comment_pr "$issue" "Done with #$pr (merged as $sha)." \
+                  || echo "::warning::Closed issue #$issue but could not comment on it."
+                continue
+              fi
+              echo "::warning title=Issue #$issue not closed::${info//$'\n'/ }"
+              comment_pr "$pr" "\`$LABEL_NAME\` merged this PR but could not close issue #$issue, which it is linked to: ${info//$'\n'/ }" \
+                || echo "::warning::Could not comment on PR #$pr."
+            done
+            if [ "$total" -gt 100 ]; then
+              echo "::warning title=More than 100 linked issues::GitHub counts $total issues that PR #$pr closes; this workflow read only the first 100."
+              comment_pr "$pr" "\`$LABEL_NAME\` merged this PR, but GitHub counts $total issues that it closes and answers with only the first 100: close the others by hand." \
+                || echo "::warning::Could not comment on PR #$pr."
+            fi
+          }
+
+          # Post-merge gate on default branch did not succeed: notify the merged PR because its session ended.
+          if [ "$RUN_EVENT" = workflow_dispatch ]; then
+            for n in $(gh api "repos/$GH_REPO/commits/$RUN_SHA/pulls" \
+                --jq '.[] | select(.merge_commit_sha == env.RUN_SHA) | .number'); do
+              comment_pr "$n" "The post-merge gate on \`$DEFAULT_BRANCH\` after \`$LABEL_NAME\` finished with \`${RUN_CONCLUSION:-unknown}\`: $RUN_URL"
+            done
+            exit 0
+          fi
+
+          # New commit pushed to a labelled PR: strip label until the new head is reviewed.
+          if [ "$EVENT_ACTION" = synchronize ]; then
+            gh_write -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/$LABEL_NAME" > /dev/null \
+              || echo "::warning::Could not remove label '$LABEL_NAME' from PR #$PR_NUMBER."
+            comment_pr "$PR_NUMBER" "New commit pushed after \`$LABEL_NAME\`: label removed. Re-apply after reviewing the updated head."
+            exit 0
+          fi
+
+          if [ -n "$PR_NUMBER" ]; then
+            numbers=$PR_NUMBER
+          else
+            numbers=$(gh api "repos/$GH_REPO/commits/$RUN_SHA/pulls" \
+              --jq '.[] | select(.state == "open" and .head.sha == env.RUN_SHA) | .number')
+          fi
+          if [ -z "$numbers" ]; then
+            echo "No open PR matches head SHA $RUN_SHA."
+            exit 0
+          fi
+
+          for n in $numbers; do
+            pr=$(gh api "repos/$GH_REPO/pulls/$n")
+            IFS=$'\t' read -r state draft head_sha base_ref same_repo has_label < <(jq -r \
+              --arg label "$LABEL_NAME" --arg repo "$GH_REPO" \
+              '[.state, .draft, .head.sha, .base.ref, (.head.repo.full_name == $repo),
+                any(.labels[]; .name == $label)] | @tsv' <<<"$pr")
+            title=$(jq -r .title <<<"$pr")
+
+            if [ "$state" != open ] || [ "$has_label" != true ] || [ "$draft" = true ]; then
+              echo "PR #$n: state=$state draft=$draft has_label=$has_label; nothing to do."
+              continue
+            fi
+            if [ "$same_repo" != true ]; then
+              echo "::notice::PR #$n comes from a fork; $LABEL_NAME only merges branches inside this repository."
+              continue
+            fi
+
+            # GITHUB_TOKEN may not create or change workflow files, so the merge API
+            # refuses such PRs on every retry: remove the label and say so once.
+            if ! workflow_files=$(gh api --paginate "repos/$GH_REPO/pulls/$n/files?per_page=100" \
+                --jq '.[] | .filename, (.previous_filename // empty) | select(startswith(".github/workflows/"))' 2>"$RUNNER_TEMP/files.err"); then
+              echo "::warning::Could not list the files of PR #$n: $(tr '\n' ' ' < "$RUNNER_TEMP/files.err")"
+              workflow_files=
+            fi
+            if [ -n "$workflow_files" ]; then
+              if gh_write -X DELETE "repos/$GH_REPO/issues/$n/labels/$LABEL_NAME" > /dev/null; then
+                removed="Label removed."
+              else
+                echo "::warning::Could not remove label '$LABEL_NAME' from PR #$n."
+                removed="Removing the label failed: remove it by hand, or every green run repeats this comment."
+              fi
+              comment_pr "$n" "$(printf '%s\n\n%s\n\n%s' \
+                "\`$LABEL_NAME\` cannot merge this PR: it changes workflow files, and \`GITHUB_TOKEN\` may not create or update files under \`.github/workflows/\`:" \
+                "$(sort -u <<<"$workflow_files" | sed 's/.*/- `&`/')" \
+                "$removed Merge this PR by hand once the gate is green.")"
+              continue
+            fi
+
+            # Look up the newest gate run for this PR against its current base at its current head.
+            gate=$(PR_NUM="$n" BASE_REF="$base_ref" gh api "repos/$GH_REPO/actions/workflows/$GATE_WORKFLOW_FILE/runs?event=pull_request&head_sha=$head_sha&per_page=100" \
+              --jq '[.workflow_runs[] | select(any(.pull_requests[]; .number == (env.PR_NUM | tonumber) and .base.ref == env.BASE_REF)
+                  or (.pull_requests | length) == 0)]
+                | (max_by(.run_number) // {}) as $newest
+                | "\($newest.status // "none") \($newest.conclusion // "-") \($newest.created_at // "-")"')
+            read -r status conclusion created_at <<<"$gate"
+            if [ "$status $conclusion" != "completed success" ]; then
+              echo "PR #$n: gate at $head_sha is '$status $conclusion'; waiting for a green run."
+              continue
+            fi
+            if [ "$(date -d "$created_at" +%s)" -lt "$(( $(date +%s) - MAX_GREEN_AGE_HOURS * 3600 ))" ]; then
+              comment_pr "$n" "\`$LABEL_NAME\`: green gate at $head_sha ran at $created_at (older than $MAX_GREEN_AGE_HOURS h) and checked an older \`$DEFAULT_BRANCH\`. Merge \`$DEFAULT_BRANCH\` in, let the gate run on the new commit, and re-apply the label."
+              continue
+            fi
+
+            # A push removes the label (`synchronize` above), but that job may not have
+            # run: it failed to start, or waits behind this one on a busy or offline
+            # runner. So the label must be newer than the newest gate run at this head:
+            # every push starts one, also a push that brings back an earlier head
+            # (by force-push or fast-forward) whose older runs predate the label.
+            # A run that a label starts (a gate with `on: pull_request: types:
+            # [labeled]`) would refuse every label; that fails safe.
+            # The events list can lag a few seconds behind the `labeled` trigger, so
+            # an answer without the newest label event is read once more.
+            labeled_at=
+            for attempt in 1 2; do
+              [ "$attempt" = 1 ] || sleep 15
+              if ! events=$(LABEL="$LABEL_NAME" gh api --paginate "repos/$GH_REPO/issues/$n/events?per_page=100" \
+                --jq '.[] | select(.event == "labeled" and .label.name == env.LABEL) | .created_at'); then
+                labeled_at=failed
+                break
+              fi
+              labeled_at=$(tail -n 1 <<<"$events")
+              [ -n "$labeled_at" ] && ! [[ "$labeled_at" < "$created_at" ]] && break
+            done
+            if [ "$labeled_at" = failed ] || [ -z "$labeled_at" ]; then
+              echo "::warning::Could not read when PR #$n was labelled; not merging it this time. Re-apply the label to retry."
+              continue
+            fi
+            # BEGIN label_predates_head (tests/test_workflow_templates.py runs this block)
+            # True when the label ($2) was applied before the newest gate run at the
+            # head ($1) started. GitHub's UTC times compare as text.
+            label_predates_head() { [[ "$2" < "$1" ]]; }
+            # END label_predates_head
+            if label_predates_head "$created_at" "$labeled_at"; then
+              if gh_write -X DELETE "repos/$GH_REPO/issues/$n/labels/$LABEL_NAME" > /dev/null; then
+                removed="Label removed."
+              else
+                echo "::warning::Could not remove label '$LABEL_NAME' from PR #$n."
+                removed="Removing the label failed: remove it by hand, or every green run repeats this comment."
+              fi
+              comment_pr "$n" "\`$LABEL_NAME\` was applied at $labeled_at, before $head_sha was last pushed (its newest gate run started at $created_at): $removed Re-apply after reviewing the updated head."
+              continue
+            fi
+
+            # Like GitHub, apply closing keywords only to merges into the default branch.
+            # Read them while the PR is open: it is the list the PR shows before merging.
+            linked_total=0 linked= linked_error=
+            if [ "$base_ref" = "$DEFAULT_BRANCH" ] \
+                && ! linked=$(linked_issues "$GH_REPO" "$n" 2>"$RUNNER_TEMP/linked.err"); then
+              linked= linked_error=$(tr '\n' ' ' < "$RUNNER_TEMP/linked.err")
+              linked_error=${linked_error:-the query failed}
+            fi
+            split_linked "$linked"
+
+            # Passing `sha` makes GitHub refuse the merge if a new commit landed meanwhile.
+            if output=$(gh_write -X PUT "repos/$GH_REPO/pulls/$n/merge" \
+                -f merge_method=squash -f sha="$head_sha" -f commit_title="$title (#$n)" 2>&1); then
+              echo "Merged PR #$n: $output"
+              merge_sha=$(jq -r '.sha // empty' <<<"$output" 2>/dev/null || true)
+            else
+              echo "::warning title=PR #$n not merged::${output//$'\n'/ }"
+              comment_pr "$n" "$(printf '%s\n\n```\n%s\n```\n\n%s' \
+                "\`$LABEL_NAME\` could not squash-merge this PR even though the gate at $head_sha is green:" \
+                "$output" \
+                "If a rebase or merge from \`$DEFAULT_BRANCH\` is needed, pushing removes the label; re-apply after review. Otherwise the next green run or re-applying the label will retry.")"
+              continue
+            fi
+
+            gh_write -X DELETE "repos/$GH_REPO/issues/$n/labels/$LABEL_NAME" > /dev/null \
+              || echo "::warning::Could not remove label '$LABEL_NAME' from merged PR #$n."
+            # Merges made with GITHUB_TOKEN do not trigger push workflows; dispatch the gate explicitly.
+            # Warn instead of failing the job if the gate workflow does not enable workflow_dispatch.
+            if [ "$base_ref" = "$DEFAULT_BRANCH" ]; then
+              if gh_write -X POST "repos/$GH_REPO/actions/workflows/$GATE_WORKFLOW_FILE/dispatches" -f ref="$DEFAULT_BRANCH"; then
+                echo "Dispatched $GATE_WORKFLOW_FILE on $DEFAULT_BRANCH."
+              else
+                echo "::warning::Could not dispatch $GATE_WORKFLOW_FILE on $DEFAULT_BRANCH (ensure it enables on: workflow_dispatch)."
+              fi
+              if [ -n "$linked_error" ]; then
+                echo "::warning title=Linked issues unknown::${linked_error}"
+                comment_pr "$n" "\`$LABEL_NAME\` merged this PR but could not ask GitHub which issues it closes, so none were closed: ${linked_error% }" \
+                  || echo "::warning::Could not comment on PR #$n."
+              else
+                close_named_issues "$n" "${merge_sha:-unknown}" "$linked" "$linked_total"
+              fi
+            fi
+          done
